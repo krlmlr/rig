@@ -46,6 +46,17 @@ teardown() {
     run R-devel -q -s -e 'cat(as.character(getRversion()))'
     [[ "$status" -eq 0 ]]
     echo "$output" | grep -q "^$devel$"
+
+    release=$(rig resolve release | cut -f1 -d" ")
+    if ! rig ls | grep -q '^[* ] release$'; then
+	run rig add release
+	[[ "$status" -eq 0 ]]
+	run rig ls
+	echo "$output" | grep -q "^[* ] release"
+    fi
+    run R-release -q -s -e 'cat(as.character(getRversion()))'
+    [[ "$status" -eq 0 ]]
+    echo "$output" | grep -q "^$release$"
 }
 
 @test "default" {

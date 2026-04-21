@@ -440,7 +440,7 @@ pub fn sc_system_make_links() -> Result<(), Box<dyn Error>> {
 }
 
 pub fn re_alias() -> Regex {
-    let re = Regex::new("^R-(release|oldrel)$").unwrap();
+    let re = Regex::new("^R-(oldrel|next|release|devel)$").unwrap();
     re
 }
 
