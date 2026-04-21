@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use simple_error::bail;
 
 use crate::dcf::*;
+use crate::download::build_client;
 use crate::repos::*;
 
 type RPackageName = String;
@@ -129,7 +130,7 @@ impl RPackageRegistry {
 
     fn get_all_versions(&self, pkg: &RPackageName) -> Result<(), Box<dyn Error>> {
         if self.client.borrow().is_none() {
-            self.client.replace(Some(reqwest::Client::new()));
+            self.client.replace(Some(build_client()));
         }
         let vers = get_all_cran_package_versions(pkg, self.client.borrow().as_ref())?;
         for package in vers {

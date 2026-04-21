@@ -165,7 +165,7 @@ fn add_rtools(version: String) -> Result<(), Box<dyn Error>> {
         vers = vec![version.replace("rtools", "")];
     }
     let myarch = get_native_arch();
-    let client = &reqwest::Client::new();
+    let client = &build_client();
     for ver in vers {
         let versuffix = if &ver[0..1] != "3" { &ver } else { "" };
         let archsuffix = if myarch == "aarch64" { "-aarch64" } else { "" };

@@ -95,7 +95,7 @@ pub fn sc_add(args: &ArgMatches) -> Result<(), Box<dyn Error>> {
     } else {
         OUTPUT.status(&format!("Downloading {} -> {}", url, target.display()));
         info!("Downloading {} -> {}", url, target.display());
-        let client = &reqwest::Client::new();
+        let client = &build_client();
         download_file(client, &url, &target.as_os_str())?;
     }
 

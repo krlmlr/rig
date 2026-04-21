@@ -48,7 +48,7 @@ pub async fn resolve_versions(
     platform: &str,
     arch: &str,
 ) -> Result<Vec<Rversion>, Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = build_client();
     let client = &client;
     let out: Vec<Result<Rversion, Box<dyn Error>>> = future::join_all(
         vers.into_iter()

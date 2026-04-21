@@ -1,5 +1,6 @@
 use futures::future;
 use futures::stream::{FuturesUnordered, StreamExt};
+use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -17,6 +18,7 @@ use clap::ArgMatches;
 
 use filetime::FileTime;
 use log::*;
+use reqwest::Certificate;
 use reqwest::StatusCode;
 use simple_error::bail;
 
@@ -27,6 +29,136 @@ use crate::resolve::get_resolve;
 use crate::rversion::Rversion;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::utils::*;
+
+// ------------------------------------------------------------------------
+// HTTP client construction
+// ------------------------------------------------------------------------
+
+// Build a reqwest client that respects user-provided CA bundles.
+//
+// In addition to the OS native root certificates that reqwest already loads
+// (via `rustls-tls-native-roots`), this honors the conventional environment
+// variables used by curl, OpenSSL, Python, etc., so a user behind a MITM
+// proxy that installs a custom CA can point rig at it without recompiling:
+//
+//   SSL_CERT_FILE / CURL_CA_BUNDLE - PEM bundle of extra root certs
+//   SSL_CERT_DIR                   - directory of PEM root certs (PATH-style)
+//
+// If the variables are unset or point at unreadable files, we log a warning
+// and fall back to a default client rather than failing outright.
+pub fn build_client() -> reqwest::Client {
+    match build_client_inner() {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(
+                "Failed to build HTTP client with custom CA certificates: {}. \
+                 Falling back to default client.",
+                err
+            );
+            reqwest::Client::new()
+        }
+    }
+}
+
+fn build_client_inner() -> Result<reqwest::Client, Box<dyn Error>> {
+    let mut builder = reqwest::Client::builder();
+    for cert in extra_root_certificates()? {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder.build()?)
+}
+
+fn extra_root_certificates() -> Result<Vec<Certificate>, Box<dyn Error>> {
+    let files: Vec<PathBuf> = ["SSL_CERT_FILE", "CURL_CA_BUNDLE"]
+        .iter()
+        .filter_map(|var| {
+            env::var_os(var).filter(|v| !v.is_empty()).map(|v| {
+                let path = PathBuf::from(v);
+                info!("Loading extra CA bundle from ${}={}", var, path.display());
+                path
+            })
+        })
+        .collect();
+
+    let dirs: Vec<PathBuf> = env::var_os("SSL_CERT_DIR")
+        .map(|v| {
+            env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    load_extra_root_certificates(&files, &dirs)
+}
+
+fn load_extra_root_certificates(
+    files: &[PathBuf],
+    dirs: &[PathBuf],
+) -> Result<Vec<Certificate>, Box<dyn Error>> {
+    let mut certs: Vec<Certificate> = Vec::new();
+
+    for path in files {
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Cannot read CA bundle {}: {}", path.display(), e))?;
+        let cert = Certificate::from_pem(&bytes)
+            .map_err(|e| format!("Cannot parse CA bundle {}: {}", path.display(), e))?;
+        certs.push(cert);
+    }
+
+    for dir in dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(err) => {
+                warn!("Cannot read $SSL_CERT_DIR entry {}: {}", dir.display(), err);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) => {
+                    warn!("Cannot read CA certificate {}: {}", path.display(), err);
+                    continue;
+                }
+            };
+            // SSL_CERT_DIR is allowed to contain unrelated files (README,
+            // hash-rehash symlinks pointing elsewhere, etc). Skip anything
+            // that is not obviously PEM rather than feeding bad bytes into
+            // the TLS stack, which would fail the whole client build.
+            if !looks_like_pem(&bytes) {
+                debug!("Skipping non-PEM file in $SSL_CERT_DIR: {}", path.display());
+                continue;
+            }
+            match Certificate::from_pem(&bytes) {
+                Ok(cert) => {
+                    debug!("Loaded CA certificate from {}", path.display());
+                    certs.push(cert);
+                }
+                Err(err) => {
+                    warn!(
+                        "Cannot parse CA certificate {} (from $SSL_CERT_DIR): {}",
+                        path.display(),
+                        err
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(certs)
+}
+
+fn looks_like_pem(bytes: &[u8]) -> bool {
+    // A PEM certificate must contain at least one BEGIN CERTIFICATE marker.
+    // We scan the whole buffer, not just the prefix, because SSL_CERT_DIR
+    // files sometimes start with a comment block.
+    const MARKER: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    bytes.windows(MARKER.len()).any(|w| w == MARKER)
+}
 
 // ------------------------------------------------------------------------
 // synchronous API
@@ -75,7 +207,7 @@ pub fn download_r(args: &ArgMatches) -> Result<(Rversion, OsString), Box<dyn Err
     } else {
         OUTPUT.status(&format!("Downloading {} -> {}", url, target.display()));
         info!("Downloading {} -> {}", url, target.display());
-        let client = &reqwest::Client::new();
+        let client = &build_client();
         download_file(client, &url, target.as_os_str())?;
     }
 
@@ -96,7 +228,7 @@ pub fn download_file_sync(
     } else {
         OUTPUT.status(&format!("Downloading {} -> {}", url, target.display()));
         info!("Downloading {} -> {}", url, target.display());
-        let client = &reqwest::Client::new();
+        let client = &build_client();
         download_file(client, url, target.as_os_str())?;
     }
 
@@ -220,7 +352,7 @@ pub async fn download_file(
 }
 
 pub fn download_json_sync(urls: Vec<String>) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = build_client();
     let client = &client;
     let resp = download_json_(client, urls)?;
     return Ok(resp);
@@ -277,7 +409,7 @@ pub async fn download_if_newer__(
 ) -> Result<(bool, Option<String>), Box<dyn Error>> {
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
     download_if_newer(client_, url, local_path, None).await
 }
@@ -374,7 +506,7 @@ pub fn download_first_available_(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_first_available__(client_, urls, local_path, etag)
@@ -397,7 +529,7 @@ pub fn download_multiple_first_available_(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_multiple_first_available__(client_, downloads, update_older)
@@ -457,7 +589,7 @@ pub fn download_multiple_first_available_with_progress<F>(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_multiple_with_progress_async(client_, downloads, update_older, progress_callback);
@@ -762,5 +894,98 @@ mod tests {
 
         // Clean up
         let _ = std::fs::remove_file(&file1_path);
+    }
+
+    // A valid self-signed PEM certificate, only used as a test fixture.
+    // Generated once with `openssl req -x509 -newkey rsa:2048 -sha256 \
+    //   -days 3650 -nodes -keyout /dev/null -subj /CN=rig-test-ca`.
+    const TEST_CA_PEM: &[u8] = b"\
+-----BEGIN CERTIFICATE-----\n\
+MIIDDTCCAfWgAwIBAgIUINv3rHUoEyrUQCem31ae2W5hIhMwDQYJKoZIhvcNAQEL\n\
+BQAwFjEUMBIGA1UEAwwLcmlnLXRlc3QtY2EwHhcNMjYwNDIxMTU1NDQ1WhcNMzYw\n\
+NDE4MTU1NDQ1WjAWMRQwEgYDVQQDDAtyaWctdGVzdC1jYTCCASIwDQYJKoZIhvcN\n\
+AQEBBQADggEPADCCAQoCggEBAN9+GWKz/aLbwWaFKDeugK7DZUTFRdOLTe/8HADf\n\
+n1WgIVrdEH20wH+Ed0TXbN+ZOYqFijU6k5hTjbjXMV8SGH0yDWUjQkhWaUZJl6BM\n\
+/LXvjqbaNA8SRGLr2r02rY2lTHNrR+6m1qS73yg4fN6Yad2M/6lgOYTEcUBqgutR\n\
+tHfaM4wGg+Yrqfz33XrfZ/IB1q0mwXMulmeZbtM7la73iGNjh6JsA5BmiU2gY72u\n\
+giiOYJom0qkI+EamW2lt+JCqyRbR+dKO0q7P+CpVC2Ofi5eermcviohQ72irFhWS\n\
+RxFJJCRmm3vsEfK4QOQtw28+NAWnuzINy9uPLJrDvQXi/Y0CAwEAAaNTMFEwHQYD\n\
+VR0OBBYEFMOx38qKL3Rm+QEmEHT1ZXTsaLAhMB8GA1UdIwQYMBaAFMOx38qKL3Rm\n\
++QEmEHT1ZXTsaLAhMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEB\n\
+ADCFbK3mW9JnD7vGIO1Sae5ACgO6Z5dMf0o0dcLTINJR22+PrDqwpwWl0sQ3IDsj\n\
+5WkuCTNawIfZh8ibt0O7zkrgLGsjgq+Fngm8czcKWUv0JwHmpghZPPUNQErE+J7d\n\
+CaHy/26rGh85A5QG9QlmkamJx3wuU/MXmBByE/NksBlukKBXXlfcYR21GebAN7k8\n\
+S01cmzbnY5gjdo8decSY31UplUfIzXkRXsjDNehjTa8OH6yEeb/Gv0QbbAd+kgzP\n\
+u5qF7kSBmxSBb0UNx9HKcuqjfta6jsb4+51vRONaezTz++w03Sneb7XlYVqr61NH\n\
+l+WOuHcGIpkJtrG2afTyS1g=\n\
+-----END CERTIFICATE-----\n";
+
+    /// Regression test for https://github.com/r-lib/rig/issues/295:
+    /// a CA bundle pointed at via env-style file / dir inputs is loaded
+    /// into the reqwest client without error.
+    #[test]
+    fn test_load_extra_root_certificates_from_file_and_dir() {
+        let tmp = std::env::temp_dir().join("rig-test-ca-certs");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let bundle = tmp.join("bundle.pem");
+        std::fs::write(&bundle, TEST_CA_PEM).unwrap();
+
+        let cert_dir = tmp.join("certs.d");
+        std::fs::create_dir_all(&cert_dir).unwrap();
+        std::fs::write(cert_dir.join("ca.pem"), TEST_CA_PEM).unwrap();
+        // A non-PEM file in the directory must be skipped with a warning,
+        // not abort the whole load.
+        std::fs::write(cert_dir.join("README"), b"not a cert").unwrap();
+
+        let certs = load_extra_root_certificates(&[bundle.clone()], &[cert_dir.clone()]).unwrap();
+        // One from the bundle, one from the directory (README is skipped).
+        assert_eq!(certs.len(), 2);
+
+        // Certs must be accepted by the reqwest client builder (the actual
+        // DER parsing happens here, not in Certificate::from_pem).
+        let mut builder = reqwest::Client::builder();
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+        builder.build().expect("client builds with extra CA roots");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_missing_file_errors() {
+        let missing = std::env::temp_dir().join("rig-does-not-exist.pem");
+        let _ = std::fs::remove_file(&missing);
+        let err = load_extra_root_certificates(&[missing], &[]).unwrap_err();
+        assert!(err.to_string().contains("Cannot read CA bundle"));
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_missing_dir_is_skipped() {
+        let missing_dir = std::env::temp_dir().join("rig-does-not-exist-dir");
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        let certs = load_extra_root_certificates(&[], &[missing_dir]).unwrap();
+        assert!(certs.is_empty());
+    }
+
+    #[test]
+    fn test_build_client_does_not_panic() {
+        // build_client() must return a functional client in whatever
+        // environment the test is running in; the OS native roots come
+        // from reqwest's own rustls-tls-native-roots feature.
+        let _ = build_client();
+    }
+
+    #[test]
+    fn test_looks_like_pem() {
+        assert!(looks_like_pem(TEST_CA_PEM));
+        assert!(looks_like_pem(
+            b"# comment\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        ));
+        assert!(!looks_like_pem(b""));
+        assert!(!looks_like_pem(b"not a certificate"));
+        assert!(!looks_like_pem(b"-----BEGIN PRIVATE KEY-----\n"));
     }
 }
