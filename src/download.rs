@@ -1,5 +1,6 @@
 use futures::future;
 use futures::stream::{FuturesUnordered, StreamExt};
+use std::env;
 use std::error::Error;
 use std::ffi::OsStr;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -17,6 +18,7 @@ use clap::ArgMatches;
 
 use filetime::FileTime;
 use log::*;
+use reqwest::Certificate;
 use reqwest::StatusCode;
 use simple_error::bail;
 
@@ -27,6 +29,141 @@ use crate::resolve::get_resolve;
 use crate::rversion::Rversion;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::utils::*;
+
+// ------------------------------------------------------------------------
+// HTTP client construction
+// ------------------------------------------------------------------------
+
+/// Build a reqwest client that respects user-provided CA bundles.
+///
+/// In addition to the OS native root certificates that reqwest already
+/// loads (via `rustls-tls-native-roots`), this honors the conventional
+/// environment variables used by curl, OpenSSL, Python, etc., so a user
+/// behind a MITM proxy that installs a custom CA can point rig at it
+/// without recompiling:
+///
+/// * `SSL_CERT_FILE` / `CURL_CA_BUNDLE` – PEM bundle of extra root certs
+/// * `SSL_CERT_DIR` – directory of individual PEM root certs (colon
+///   separated, like `$PATH`)
+///
+/// If the variables are unset or point at unreadable files, we log a
+/// warning and fall back to a default client rather than failing outright.
+pub fn build_client() -> reqwest::Client {
+    match build_client_inner() {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(
+                "Failed to build HTTP client with custom CA certificates: {}. \
+                 Falling back to default client.",
+                err
+            );
+            reqwest::Client::new()
+        }
+    }
+}
+
+fn build_client_inner() -> Result<reqwest::Client, Box<dyn Error>> {
+    let mut builder = reqwest::Client::builder();
+    for cert in extra_root_certificates()? {
+        builder = builder.add_root_certificate(cert);
+    }
+    Ok(builder.build()?)
+}
+
+fn extra_root_certificates() -> Result<Vec<Certificate>, Box<dyn Error>> {
+    let files: Vec<(&str, PathBuf)> = ["SSL_CERT_FILE", "CURL_CA_BUNDLE"]
+        .iter()
+        .filter_map(|var| {
+            env::var_os(var).and_then(|p| {
+                if p.is_empty() {
+                    None
+                } else {
+                    Some((*var, PathBuf::from(p)))
+                }
+            })
+        })
+        .collect();
+
+    let dirs: Vec<PathBuf> = env::var_os("SSL_CERT_DIR")
+        .map(|dirs| {
+            env::split_paths(&dirs)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    load_extra_root_certificates(&files, &dirs)
+}
+
+fn load_extra_root_certificates(
+    files: &[(&str, PathBuf)],
+    dirs: &[PathBuf],
+) -> Result<Vec<Certificate>, Box<dyn Error>> {
+    let mut certs: Vec<Certificate> = Vec::new();
+
+    for (var, path) in files {
+        info!("Loading extra CA bundle from ${}={}", var, path.display());
+        let bytes = fs::read(path)
+            .map_err(|e| format!("Cannot read CA bundle {} (${}): {}", path.display(), var, e))?;
+        let bundle = Certificate::from_pem_bundle(&bytes).map_err(|e| {
+            format!(
+                "Cannot parse CA bundle {} (${}): {}",
+                path.display(),
+                var,
+                e
+            )
+        })?;
+        debug!(
+            "Loaded {} certificate(s) from ${}={}",
+            bundle.len(),
+            var,
+            path.display()
+        );
+        certs.extend(bundle);
+    }
+
+    for dir in dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(err) => {
+                warn!("Cannot read $SSL_CERT_DIR entry {}: {}", dir.display(), err);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) => {
+                    warn!("Cannot read CA certificate {}: {}", path.display(), err);
+                    continue;
+                }
+            };
+            match Certificate::from_pem_bundle(&bytes) {
+                Ok(bundle) => {
+                    debug!(
+                        "Loaded {} certificate(s) from {}",
+                        bundle.len(),
+                        path.display()
+                    );
+                    certs.extend(bundle);
+                }
+                Err(err) => {
+                    warn!(
+                        "Cannot parse CA certificate {} (from $SSL_CERT_DIR): {}",
+                        path.display(),
+                        err
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(certs)
+}
 
 // ------------------------------------------------------------------------
 // synchronous API
@@ -75,7 +212,7 @@ pub fn download_r(args: &ArgMatches) -> Result<(Rversion, OsString), Box<dyn Err
     } else {
         OUTPUT.status(&format!("Downloading {} -> {}", url, target.display()));
         info!("Downloading {} -> {}", url, target.display());
-        let client = &reqwest::Client::new();
+        let client = &build_client();
         download_file(client, &url, target.as_os_str())?;
     }
 
@@ -96,7 +233,7 @@ pub fn download_file_sync(
     } else {
         OUTPUT.status(&format!("Downloading {} -> {}", url, target.display()));
         info!("Downloading {} -> {}", url, target.display());
-        let client = &reqwest::Client::new();
+        let client = &build_client();
         download_file(client, url, target.as_os_str())?;
     }
 
@@ -220,7 +357,7 @@ pub async fn download_file(
 }
 
 pub fn download_json_sync(urls: Vec<String>) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
-    let client = reqwest::Client::new();
+    let client = build_client();
     let client = &client;
     let resp = download_json_(client, urls)?;
     return Ok(resp);
@@ -277,7 +414,7 @@ pub async fn download_if_newer__(
 ) -> Result<(bool, Option<String>), Box<dyn Error>> {
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
     download_if_newer(client_, url, local_path, None).await
 }
@@ -374,7 +511,7 @@ pub fn download_first_available_(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_first_available__(client_, urls, local_path, etag)
@@ -397,7 +534,7 @@ pub fn download_multiple_first_available_(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_multiple_first_available__(client_, downloads, update_older)
@@ -457,7 +594,7 @@ pub fn download_multiple_first_available_with_progress<F>(
 
     let client_ = match client {
         Some(c) => c,
-        None => &reqwest::Client::new(),
+        None => &build_client(),
     };
 
     download_multiple_with_progress_async(client_, downloads, update_older, progress_callback);
@@ -567,6 +704,111 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // A publicly available root CA (ISRG Root X1) used only as a valid
+    // PEM fixture for parsing tests. Nothing is validated against it – we
+    // only need well-formed PEM bytes.
+    const TEST_PEM_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE6xnG/jFOdMv
+EbmPz1NXhnUjD6oVwwlapbf+lBQ0aC+kpmIc7vNmXa1F18XXONgmV1Scwg00F4IP
+wPxmiTAmvaOs0g8jd42PYIC4/WxnLYkWZewxWRN0zwhFFBLksLsrOSyT4VAf4cob
+aPoPz/uhoufDgaTlOVsL8QQ8AgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+";
+
+    fn make_tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rig_cert_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_empty() {
+        let certs = load_extra_root_certificates(&[], &[]).unwrap();
+        assert!(certs.is_empty());
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_from_file() {
+        let dir = make_tmp_dir("file");
+        let pem_path = dir.join("bundle.pem");
+        std::fs::write(&pem_path, TEST_PEM_CA).unwrap();
+
+        let files = vec![("SSL_CERT_FILE", pem_path.clone())];
+        let certs = load_extra_root_certificates(&files, &[]).unwrap();
+        assert_eq!(certs.len(), 1, "expected exactly one certificate");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_missing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "rig_cert_test_missing_{}.pem",
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let files = vec![("SSL_CERT_FILE", path)];
+        let result = load_extra_root_certificates(&files, &[]);
+        assert!(result.is_err(), "missing file should produce an error");
+    }
+
+    #[test]
+    fn test_load_extra_root_certificates_from_dir() {
+        let dir = make_tmp_dir("dir");
+        std::fs::write(dir.join("ca.pem"), TEST_PEM_CA).unwrap();
+        // A non-PEM file in the same dir should be ignored (warn + skip).
+        std::fs::write(dir.join("not-a-cert.txt"), b"garbage").unwrap();
+
+        let certs = load_extra_root_certificates(&[], &[dir.clone()]).unwrap();
+        assert_eq!(
+            certs.len(),
+            1,
+            "expected exactly one certificate from SSL_CERT_DIR"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_client_does_not_panic_without_env() {
+        // Smoke test: build_client() must succeed regardless of SSL_CERT_*
+        // env state – either by loading the user's CA bundle, or by falling
+        // back to the default client. This is the common path exercised
+        // whenever rig starts up.
+        let _client = build_client();
+    }
 
     #[test]
     fn test_download_multiple_first_available_no_downloads() {
